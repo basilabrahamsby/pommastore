@@ -181,15 +181,45 @@ async def get_storefront_order_invoice_pdf(
     )
 
 
-@router.get("/shipping/verify-pincode", status_code=200)
-async def verify_shipping_pincode(pincode: str = Query(""), city: str = Query("")):
+def _calculate_emirate_shipping_fee(city: str = "", pincode: str = "") -> float:
     clean_target = f"{city} {pincode}".strip().lower()
-    
     # Abu Dhabi & Remote Area rate: 25 AED. All other Emirates: 17 AED.
     if any(k in clean_target for k in ["abu dhabi", "abudhabi", "al ain", "alain", "remote"]):
-        fee = 25.0
-    else:
-        fee = 17.0
+        return 25.0
+    return 17.0
+
+
+async def _compute_server_shipping_amount(
+    db: AsyncSession,
+    subtotal: float,
+    shipping_address: Optional[Dict[str, Any]],
+) -> float:
+    layout_res = await db.execute(
+        select(SystemSettings).where(SystemSettings.key == "storefront_layout")
+    )
+    layout_setting = layout_res.scalar_one_or_none()
+    free_shipping_limit = 100.0
+    if layout_setting and isinstance(layout_setting.value, dict):
+        raw_limit = layout_setting.value.get("free_shipping_limit")
+        if raw_limit is not None:
+            try:
+                free_shipping_limit = float(raw_limit)
+            except (TypeError, ValueError):
+                free_shipping_limit = 100.0
+
+    if float(subtotal) >= free_shipping_limit:
+        return 0.0
+
+    sa = shipping_address or {}
+    return _calculate_emirate_shipping_fee(
+        str(sa.get("city") or sa.get("state") or ""),
+        str(sa.get("pincode") or ""),
+    )
+
+
+@router.get("/shipping/verify-pincode", status_code=200)
+async def verify_shipping_pincode(pincode: str = Query(""), city: str = Query("")):
+    fee = _calculate_emirate_shipping_fee(city, pincode)
         
     return {
         "serviceable": True,
@@ -260,7 +290,7 @@ async def storefront_checkout(
             db.add(customer)
 
     sa_pin = str((body.shipping_address or {}).get("pincode", "")).strip()
-    if not body.customer_phone or not body.customer_email or not sa_pin or sa_pin in ("00000", "000", "0"):
+    if not body.customer_phone or not body.customer_email or not sa_pin or set(sa_pin) == {"0"}:
         raise HTTPException(
             status_code=400, 
             detail="Mobile, email, and a valid Postal/PIN code are compulsory to complete checkout."
@@ -324,6 +354,11 @@ async def storefront_checkout(
             raise HTTPException(status_code=400, detail="Insufficient loyalty points for redemption.")
         redemption_amount = float(body.loyalty_points_used)
         customer.loyalty_points -= body.loyalty_points_used
+
+    # Server-side shipping fee enforcement (ignores untrusted client shipping_amount)
+    body.shipping_amount = await _compute_server_shipping_amount(
+        db, float(subtotal), body.shipping_address
+    )
 
     total = max(0.0, subtotal - capped_discount + body.tax_amount + body.shipping_amount - redemption_amount)
 
@@ -583,6 +618,11 @@ async def create_razorpay_order(
         if customer.loyalty_points < body.loyalty_points_used:
             raise HTTPException(status_code=400, detail="Insufficient loyalty points for redemption.")
         redemption_amount = float(body.loyalty_points_used)
+
+    # Server-side shipping fee enforcement (ignores untrusted client shipping_amount)
+    body.shipping_amount = await _compute_server_shipping_amount(
+        db, float(subtotal), body.shipping_address
+    )
 
     total = subtotal - body.discount_amount + body.tax_amount + body.shipping_amount - redemption_amount
     if total < 0:
@@ -963,6 +1003,11 @@ async def create_stripe_order(
         if customer.loyalty_points < body.loyalty_points_used:
             raise HTTPException(status_code=400, detail="Insufficient loyalty points for redemption.")
         redemption_amount = float(body.loyalty_points_used)
+
+    # Server-side shipping fee enforcement (ignores untrusted client shipping_amount)
+    body.shipping_amount = await _compute_server_shipping_amount(
+        db, float(subtotal), body.shipping_address
+    )
 
     total = subtotal - body.discount_amount + body.tax_amount + body.shipping_amount - redemption_amount
     if total < 0:

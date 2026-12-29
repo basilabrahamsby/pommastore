@@ -226,9 +226,11 @@ export default function Checkout() {
     country: 'United Arab Emirates'
   });
 
-  const [shippingFee, setShippingFee] = useState(0);
+  const [shippingFee, setShippingFee] = useState(17);
 
   useEffect(() => {
+    let cancelled = false;
+
     const updateShippingRate = async () => {
       let targetCity = addressForm.city;
       let targetPin = addressForm.pincode;
@@ -241,16 +243,23 @@ export default function Checkout() {
         }
       }
 
-      if (targetCity && (targetCity.toLowerCase().includes('dubai') || targetCity.toLowerCase().includes('sharjah') || targetCity.toLowerCase().includes('ajman'))) {
-        setShippingFee(0);
-      } else {
-        setShippingFee(17);
-      }
+      const normalizedTarget = `${targetCity || ''} ${targetPin || ''}`.toLowerCase();
+      const fallbackFee =
+        normalizedTarget.includes('abu dhabi') ||
+        normalizedTarget.includes('abudhabi') ||
+        normalizedTarget.includes('al ain') ||
+        normalizedTarget.includes('alain') ||
+        normalizedTarget.includes('remote')
+          ? 25
+          : 17;
+      setShippingFee(fallbackFee);
 
       if (targetCity || targetPin) {
         try {
-          const res = await api.get(`/orders/shipping/verify-pincode?city=${encodeURIComponent(targetCity)}&pincode=${encodeURIComponent(targetPin)}`);
-          if (res.data && res.data.shipping_fee) {
+          const res = await api.get(
+            `/orders/shipping/verify-pincode?city=${encodeURIComponent(targetCity || '')}&pincode=${encodeURIComponent(targetPin || '')}`
+          );
+          if (!cancelled && res.data && typeof res.data.shipping_fee === 'number') {
             setShippingFee(res.data.shipping_fee);
           }
         } catch (err) {
@@ -260,6 +269,9 @@ export default function Checkout() {
     };
 
     updateShippingRate();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedAddressId, addressForm.city, addressForm.state, addressForm.pincode, addresses]);
 
   useEffect(() => {
@@ -372,7 +384,8 @@ export default function Checkout() {
       let shippingAddressData = {};
       if (selectedAddressId === 'new') {
         // Validate new address for UAE
-        if (!addressForm.address_line1 || !addressForm.city || !addressForm.pincode || addressForm.pincode === '00000') {
+        const cleanPin = (addressForm.pincode || '').trim();
+        if (!addressForm.address_line1 || !addressForm.city || !cleanPin || /^0+$/.test(cleanPin)) {
           alert('Please enter a valid Postal / PIN Code for your delivery address.');
           setPlacingOrder(false);
           return;
